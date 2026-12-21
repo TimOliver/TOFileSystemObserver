@@ -1,6 +1,15 @@
 x.y.z Release Notes (yyyy-MM-dd)
 =============================================================
 
+### Fixed
+
+* The `NSURL` and `NSFileManager` categories are now imported by `TOFileSystemObserver.h`.
+  Through Swift Package Manager, `@import TOFileSystemObserver;` didn't expose them,
+  and importing their headers directly didn't help either, because the package's
+  module only exports what the umbrella header imports.
+* The Swift package's minimum deployment targets now match the podspec: iOS 11.0 and
+  macOS 10.13.
+
 0.1.0 Release Notes (2026-05-04)
 =============================================================
 

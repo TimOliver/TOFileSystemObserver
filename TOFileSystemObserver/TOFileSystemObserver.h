@@ -28,6 +28,9 @@
 #import "TOFileSystemItemListChanges.h"
 #import "TOFileSystemChanges.h"
 #import "TOFileSystemObserverConstants.h"
+#import "NSURL+TOFileSystemUUID.h"
+#import "NSURL+TOFileSystemAttributes.h"
+#import "NSFileManager+TOFileSystemDirectoryEnumerator.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
