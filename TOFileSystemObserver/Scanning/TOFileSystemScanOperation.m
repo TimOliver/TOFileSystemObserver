@@ -225,6 +225,13 @@ NSString * const kTOFileSystemTrashFolderName = @"/.Trash/";
         }
     }
     
+    // A directory can still have readable children when its own UUID is
+    // unavailable. Keep it queued, but never infer a move or replacement.
+    if (!uuid.length) {
+        [self _verifyItemIsNotMissingAtURL:url];
+        return;
+    }
+
     // Check if the item had been moved
     if (![self _verifyIfItemWasMovedOrDeletedWithURL:url uuid:uuid]) {
         return;
@@ -232,6 +239,10 @@ NSString * const kTOFileSystemTrashFolderName = @"/.Trash/";
     
     // Verify this file has a unique UUID.
     uuid = [self _uniqueUUIDForItemAtURL:url withUUID:uuid];
+    if (!uuid.length) {
+        [self _verifyItemIsNotMissingAtURL:url];
+        return;
+    }
     
     // Perform a verification of the item, and trigger the appropriate notifications
     [self _verifyItemAtURL:url uuid:uuid];
@@ -259,8 +270,9 @@ NSString * const kTOFileSystemTrashFolderName = @"/.Trash/";
         NSString *uuid = [self.allItems uuidForItemWithURL:url];
         if (uuid) { continue; }
         
-        // If we didn't have a UUID, try and get one from the folder
+        // A delayed child event can outlive its parent directory.
         uuid = [self.filePresenter uuidForItemAtURL:url];
+        if (!uuid.length) { continue; }
         
         // Check if we had persisted this uuid, so it's been properly imported before
         if (self.allItems[uuid] != nil) { continue; }
@@ -327,6 +339,15 @@ NSString * const kTOFileSystemTrashFolderName = @"/.Trash/";
     
     // We've confirmed that this file has been moved or renamed.
     
+    // A move can take over a path that was also pending deletion. Retire
+    // its old identity before the move overwrites the reverse lookup.
+    NSString *displaced = [self.allItems uuidForItemWithURL:url];
+    if (displaced && [self.missingItems[displaced] isEqual:url]) {
+        [self.allItems removeItemURLForUUID:displaced];
+        [self.missingItems removeObjectForKey:displaced];
+        [self.delegate scanOperation:self didDeleteItemAtURL:url withUUID:displaced];
+    }
+
     // Update the store for the new location
     [self.allItems setItemURL:url forUUID:uuid];
     
@@ -373,13 +394,23 @@ NSString * const kTOFileSystemTrashFolderName = @"/.Trash/";
 - (void)_cleanUpFilesPendingDeletion {
     if (self.missingItems.count == 0) { return; }
     
-    // Loop through each missing item entry
-    for (NSString *uuid in self.missingItems.allKeys) {
-        // Remove it from the master store
+    // Resolve returning paths before committing any deletions. A rescan
+    // can cancel a pending deletion at a different path, in either order.
+    for (NSURL *url in self.missingItems.allValues) {
+        if (![self.fileManager fileExistsAtPath:url.path]) { continue; }
+        NSString *currentUUID = url.to_fileSystemUUID;
+        if (currentUUID.length && ![currentUUID isEqualToString:[self.allItems uuidForItemWithURL:url]]) {
+            [self _scanItemAtURL:url pendingDirectories:nil];
+        }
+    }
+
+    for (NSString *uuid in self.missingItems) {
+        NSURL *url = self.missingItems[uuid];
+        if (![[self.allItems uuidForItemWithURL:url] isEqualToString:uuid]) { continue; }
+        if ([self.fileManager fileExistsAtPath:url.path]) { continue; }
+
         [self.allItems removeItemURLForUUID:uuid];
-        
-        // Trigger a delegate update event
-        [self.delegate scanOperation:self didDeleteItemAtURL:self.missingItems[uuid] withUUID:uuid];
+        [self.delegate scanOperation:self didDeleteItemAtURL:url withUUID:uuid];
     }
 }
 

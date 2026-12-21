@@ -90,6 +90,7 @@ static inline void TOFileSystemItemListCallBlock(id block, id observer, id chang
     // Build a new list of files from what is currently on disk
     for (NSURL * const url in enumerator) {
         TOFileSystemItem * const item = [self.fileSystemObserver itemForFileAtURL:url];
+        if (!item.uuid.length) { continue; }
 
         // Add the list to the item's store so it can notify of updates
         [item addToList:self];
@@ -223,8 +224,9 @@ static inline void TOFileSystemItemListCallBlock(id block, id observer, id chang
     // Skip if this item is already in the list
     if (self.items[uuid]) { return; }
 
-    // Generate a new item and add it to our list
+    // The item may have disappeared before this update reached the main queue.
     TOFileSystemItem * const item = [self.fileSystemObserver itemForFileAtURL:url];
+    if (!item.uuid.length) { return; }
     [item addToList:self];
     self.items[item.uuid] = item;
 

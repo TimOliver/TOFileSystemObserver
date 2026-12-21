@@ -55,6 +55,15 @@
 // fast if a regression brings back cross-instance serialisation.
 static const NSTimeInterval kTestScanTimeout = 10.0;
 
+// Stand in for the presenter's nullable attribute lookup without changing permissions.
+@interface TOScanTestPresenter : NSObject
+@property (nonatomic, copy) NSString * _Nullable (^lookup)(NSURL *url);
+@end
+
+@implementation TOScanTestPresenter
+- (nullable NSString *)uuidForItemAtURL:(NSURL *)url { return self.lookup(url); }
+@end
+
 @interface TOFileSystemObserverIntegrationTests : XCTestCase
 
 @property (nonatomic, strong) NSURL *tempDirectory;
@@ -606,6 +615,185 @@ static const NSTimeInterval kTestScanTimeout = 10.0;
     [list itemDidRefreshWithUUID:uuid];
 
     [self waitForExpectations:@[changeBroadcast] timeout:1.0];
+}
+
+- (void)testDelayedChildEventAfterParentRemovalStillDeletesTheKnownChild
+{
+    NSURL *child = [self.tempDirectory URLByAppendingPathComponent:@"Gone/01.cbz"];
+    TOFileSystemItemURLDictionary *items = [[TOFileSystemItemURLDictionary alloc] initWithBaseURL:self.tempDirectory];
+    NSString *uuid = NSUUID.UUID.UUIDString;
+    items[uuid] = child;
+
+    // The parent has disappeared before a queued file-presenter event arrives.
+    TOFileSystemScanOperation *scan = [[TOFileSystemScanOperation alloc]
+        initForItemScanWithItemURLs:@[child] baseURL:self.tempDirectory skippingItems:@[]
+        allItemsDictionary:items filePresenter:[TOFileSystemPresenter new]];
+    scan.delegate = (id<TOFileSystemScanOperationDelegate>)self.observer;
+    XCTAssertNoThrow([scan start]);
+    XCTAssertNil(items[uuid]);
+    XCTAssertEqual(items.count, 0U);
+}
+
+- (void)testPresentFileWithUnavailableUUIDKeepsItsCachedIdentity
+{
+    NSURL *file = [self.tempDirectory URLByAppendingPathComponent:@"01.cbz"];
+    XCTAssertTrue([NSData.data writeToURL:file atomically:YES]);
+    TOFileSystemItemURLDictionary *items = [[TOFileSystemItemURLDictionary alloc] initWithBaseURL:self.tempDirectory];
+    NSString *uuid = NSUUID.UUID.UUIDString;
+    items[uuid] = file;
+    TOScanTestPresenter *presenter = [TOScanTestPresenter new];
+    presenter.lookup = ^NSString *(NSURL *url) { return nil; };
+
+    TOFileSystemScanOperation *scan = [[TOFileSystemScanOperation alloc]
+        initForItemScanWithItemURLs:@[file] baseURL:self.tempDirectory skippingItems:@[]
+        allItemsDictionary:items filePresenter:(id)presenter];
+    scan.delegate = (id<TOFileSystemScanOperationDelegate>)self.observer;
+    XCTAssertNoThrow([scan start]);
+    XCTAssertEqualObjects([items uuidForItemWithURL:file], uuid);
+    XCTAssertEqualObjects([items itemURLForUUID:uuid].path, file.path);
+}
+
+- (void)testFullScanStillVisitsChildrenWhenDirectoryUUIDIsUnavailable
+{
+    NSURL *folder = [self.tempDirectory URLByAppendingPathComponent:@"Comics" isDirectory:YES];
+    XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:nil error:nil]);
+    NSURL *file = [folder URLByAppendingPathComponent:@"01.cbz"];
+    XCTAssertTrue([NSData.data writeToURL:file atomically:YES]);
+    TOFileSystemItemURLDictionary *items = [[TOFileSystemItemURLDictionary alloc] initWithBaseURL:self.tempDirectory];
+    TOScanTestPresenter *presenter = [TOScanTestPresenter new];
+    presenter.lookup = ^NSString *(NSURL *url) {
+        return [url.lastPathComponent isEqualToString:@"Comics"] ? nil : [url to_generateFileSystemUUID];
+    };
+    TOFileSystemScanOperation *scan = [[TOFileSystemScanOperation alloc]
+        initForFullScanWithDirectoryAtURL:self.tempDirectory skippingItems:@[]
+        allItemsDictionary:items filePresenter:(id)presenter];
+    scan.delegate = (id<TOFileSystemScanOperationDelegate>)self.observer;
+    XCTAssertNoThrow([scan start]);
+    XCTAssertNotNil([items uuidForItemWithURL:file]);
+    XCTAssertNil([items uuidForItemWithURL:folder]);
+}
+
+- (void)testFailedDuplicateUUIDAssignmentLeavesTheOriginalAlone
+{
+    NSURL *original = [self.tempDirectory URLByAppendingPathComponent:@"original.cbz"];
+    NSURL *copy = [self.tempDirectory URLByAppendingPathComponent:@"copy.cbz"];
+    XCTAssertTrue([NSData.data writeToURL:original atomically:YES]);
+    XCTAssertTrue([NSData.data writeToURL:copy atomically:YES]);
+    NSString *uuid = [original to_generateFileSystemUUID];
+    TOFileSystemItemURLDictionary *items = [[TOFileSystemItemURLDictionary alloc] initWithBaseURL:self.tempDirectory];
+    items[uuid] = original;
+
+    // Simulate a duplicate whose attribute disappears before the uniqueness check.
+    TOScanTestPresenter *presenter = [TOScanTestPresenter new];
+    presenter.lookup = ^NSString *(NSURL *url) { return uuid; };
+    TOFileSystemScanOperation *scan = [[TOFileSystemScanOperation alloc]
+        initForItemScanWithItemURLs:@[copy] baseURL:self.tempDirectory skippingItems:@[]
+        allItemsDictionary:items filePresenter:(id)presenter];
+    scan.delegate = (id<TOFileSystemScanOperationDelegate>)self.observer;
+    XCTAssertNoThrow([scan start]);
+    XCTAssertEqualObjects([items itemURLForUUID:uuid].path, original.path);
+    XCTAssertNil([items uuidForItemWithURL:copy]);
+}
+
+- (void)checkFileReturningDuringScanWithReplacement:(BOOL)replace
+{
+    NSURL *file = [self.tempDirectory URLByAppendingPathComponent:@"01.cbz"];
+    NSURL *other = [self.tempDirectory URLByAppendingPathComponent:@"02.cbz"];
+    XCTAssertTrue([NSData.data writeToURL:other atomically:YES]);
+    TOFileSystemItemURLDictionary *items = [[TOFileSystemItemURLDictionary alloc] initWithBaseURL:self.tempDirectory];
+    NSString *uuid = NSUUID.UUID.UUIDString;
+    NSString *returningUUID = replace ? NSUUID.UUID.UUIDString : uuid;
+    items[uuid] = file;
+    TOScanTestPresenter *presenter = [TOScanTestPresenter new];
+    presenter.lookup = ^NSString *(NSURL *url) {
+        // Restore the first path between its existence check and the end of the batch.
+        if ([url.lastPathComponent isEqualToString:@"02.cbz"]) {
+            [NSData.data writeToURL:file atomically:YES];
+            [file to_setFileSystemUUID:returningUUID];
+        }
+        return url.to_fileSystemUUID ?: [url to_generateFileSystemUUID];
+    };
+    TOFileSystemScanOperation *scan = [[TOFileSystemScanOperation alloc]
+        initForItemScanWithItemURLs:@[file, other] baseURL:self.tempDirectory skippingItems:@[]
+        allItemsDictionary:items filePresenter:(id)presenter];
+    scan.delegate = (id<TOFileSystemScanOperationDelegate>)self.observer;
+    [scan start];
+    XCTAssertEqualObjects(file.to_fileSystemUUID, returningUUID);
+    XCTAssertEqualObjects([items uuidForItemWithURL:file], returningUUID);
+    if (replace) { XCTAssertNil(items[uuid]); }
+    XCTAssertNotNil([items uuidForItemWithURL:other]);
+}
+
+- (void)testPendingDeletionKeepsAFileThatReturnedDuringTheSameBatch
+{
+    [self checkFileReturningDuringScanWithReplacement:NO];
+}
+
+- (void)testPendingDeletionReconcilesAReplacementAtTheSamePath
+{
+    [self checkFileReturningDuringScanWithReplacement:YES];
+}
+
+- (void)testPendingMoveOverAnotherMissingFileOnlyDeletesTheDisplacedIdentity
+{
+    NSURL *destination = [self.tempDirectory URLByAppendingPathComponent:@"01.cbz"];
+    NSURL *source = [self.tempDirectory URLByAppendingPathComponent:@"02.cbz"];
+    NSURL *other = [self.tempDirectory URLByAppendingPathComponent:@"03.cbz"];
+    XCTAssertTrue([NSData.data writeToURL:other atomically:YES]);
+    NSString *displaced = NSUUID.UUID.UUIDString;
+    NSString *moved = NSUUID.UUID.UUIDString;
+    TOFileSystemItemURLDictionary *items = [[TOFileSystemItemURLDictionary alloc] initWithBaseURL:self.tempDirectory];
+    items[displaced] = destination;
+    items[moved] = source;
+
+    NSMutableArray *deletions = [NSMutableArray array];
+    [self.tokens addObject:[self.observer addNotificationBlock:
+        ^(TOFileSystemObserver *observer, TOFileSystemObserverNotificationType type, TOFileSystemChanges *changes) {
+            if (changes.deletedItems.count) { [deletions addObjectsFromArray:changes.deletedItems.allKeys]; }
+        }]];
+    TOScanTestPresenter *presenter = [TOScanTestPresenter new];
+    presenter.lookup = ^NSString *(NSURL *url) {
+        // Both paths were absent when visited. The second file reappears at the first path.
+        if ([url.lastPathComponent isEqualToString:@"03.cbz"]) {
+            [NSData.data writeToURL:destination atomically:YES];
+            [destination to_setFileSystemUUID:moved];
+        }
+        return url.to_fileSystemUUID ?: [url to_generateFileSystemUUID];
+    };
+    TOFileSystemScanOperation *scan = [[TOFileSystemScanOperation alloc]
+        initForItemScanWithItemURLs:@[destination, source, other] baseURL:self.tempDirectory skippingItems:@[]
+        allItemsDictionary:items filePresenter:(id)presenter];
+    scan.delegate = (id<TOFileSystemScanOperationDelegate>)self.observer;
+    XCTAssertNoThrow([scan start]);
+    XCTAssertEqualObjects(deletions, @[displaced]);
+    XCTAssertNil(items[displaced]);
+    XCTAssertNil([items uuidForItemWithURL:source]);
+    XCTAssertEqualObjects([items uuidForItemWithURL:destination], moved);
+    XCTAssertEqualObjects([items itemURLForUUID:moved].path, destination.path);
+}
+
+- (void)testDelayedListInsertionSkipsAnItemThatHasAlreadyGone
+{
+    TOFileSystemItemList *list = [self.observer itemListForDirectoryAtURL:self.tempDirectory];
+    XCTAssertNotNil(list);
+    NSURL *gone = [self.tempDirectory URLByAppendingPathComponent:@"Gone.cbz"];
+    XCTAssertNoThrow([list addItemWithUUID:NSUUID.UUID.UUIDString itemURL:gone]);
+    XCTAssertEqual(list.count, 0U);
+}
+
+- (void)testMissingDirectoryCannotProduceAnUnidentifiedList
+{
+    NSURL *gone = [self.tempDirectory URLByAppendingPathComponent:@"Gone" isDirectory:YES];
+    XCTAssertNil([self.observer itemListForDirectoryAtURL:gone]);
+}
+
+- (void)testRemovedDirectoryWithACachedUUIDCannotCreateANewList
+{
+    NSURL *folder = [self.tempDirectory URLByAppendingPathComponent:@"Gone" isDirectory:YES];
+    XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:nil error:nil]);
+    XCTAssertNotNil([self.observer itemForFileAtURL:folder]);
+    XCTAssertTrue([NSFileManager.defaultManager removeItemAtURL:folder error:nil]);
+    XCTAssertNil([self.observer itemListForDirectoryAtURL:folder]);
 }
 
 - (void)testScanOperationNumberOfDirectoryLevelsCountsDepth

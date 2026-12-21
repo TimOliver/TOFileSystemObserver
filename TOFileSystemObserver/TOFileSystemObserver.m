@@ -300,12 +300,18 @@ static TOFileSystemObserver *_sharedObserver = nil;
             // Fetch the UUID for this item and see if we've cached it already
             NSString *uuid = [self uuidForItemAtURL:directoryURL];
             uuid = [self _verifiedUniqueUUIDForItemAtURL:directoryURL uuid:uuid];
+            if (!uuid.length) { return; }
             itemList = self.itemListTable[uuid];
             if (itemList) { return; }
             
             // Create a new one, and save it to the map table
             itemList = [[TOFileSystemItemList alloc] initWithDirectoryURL:directoryURL
                                                        fileSystemObserver:self];
+            // The directory may have vanished or been replaced after the lookup.
+            if (![itemList.uuid isEqualToString:uuid]) {
+                itemList = nil;
+                return;
+            }
             self.itemListTable[uuid] = itemList;
             self.allItems[uuid] = directoryURL;
         }
@@ -340,12 +346,17 @@ static TOFileSystemObserver *_sharedObserver = nil;
             // Fetch the UUID for this item and see if we've cached it already
             NSString *uuid = [self uuidForItemAtURL:fileURL];
             uuid = [self _verifiedUniqueUUIDForItemAtURL:fileURL uuid:uuid];
+            if (!uuid.length) { return; }
             item = self.itemTable[uuid];
             if (item) { return; }
             
             // Create a new one, and save it to the map table
             item = [[TOFileSystemItem alloc] initWithItemAtFileURL:fileURL
                                                 fileSystemObserver:self];
+            if (![item.uuid isEqualToString:uuid]) {
+                item = nil;
+                return;
+            }
             self.itemTable[uuid] = item;
             self.allItems[uuid] = fileURL;
         }
@@ -364,6 +375,7 @@ static TOFileSystemObserver *_sharedObserver = nil;
 }
 
 - (NSString *)_verifiedUniqueUUIDForItemAtURL:(NSURL *)itemURL uuid:(NSString *)uuid {
+    if (!uuid.length) { return nil; }
     // If it was detected that there are two items with the same UUID
     // in the master list, regenerate the UUID for this one
 
