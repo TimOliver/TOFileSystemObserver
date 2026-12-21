@@ -9,6 +9,8 @@ x.y.z Release Notes (yyyy-MM-dd)
   module only exports what the umbrella header imports.
 * The Swift package's minimum deployment targets now match the podspec: iOS 11.0 and
   macOS 10.13.
+* The Swift package no longer forces a dynamic library. Xcode didn't embed it in apps
+  that added the package, so they crashed at launch with "Library not loaded".
 
 0.1.0 Release Notes (2026-05-04)
 =============================================================
